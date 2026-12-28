@@ -1,12 +1,16 @@
-# Constrained sampling for Zeitlin’s model
+# MOCHI
 
-This repository contains the solvers, samplers and numerical experiments for two-dimensional flow on the sphere. The code compares matrix entropy and Miller–Robert–Sommeria predictions with constrained Hamiltonian Monte Carlo samples at fixed energy, angular momentum and vorticity spectrum.
+**Matrix Orbits with Constrained Hamiltonian Integration**
+
+MOCHI samples equilibria of two-dimensional flow on the sphere in Zeitlin’s model. It uses constrained Hamiltonian Monte Carlo to hold energy, angular momentum and the vorticity spectrum fixed. The numerical experiments compare the samples with predictions from matrix entropy and Miller–Robert–Sommeria theory.
 
 ## Run a small experiment
 
 Use Python 3.12 on macOS or Linux. The demo generates its own initial field and runs 50 trajectories at N = 32. It needs no download of research data or C++ compiler.
 
 ```sh
+git clone https://github.com/infamoussoap/pyMOCHI.git
+cd pyMOCHI
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
