@@ -1,0 +1,45 @@
+# Only the source trees and project instructions belong in Git.
+/*
+!/.gitignore
+!/Makefile
+!/README.md
+!/requirements.txt
+!/analysis/
+!/cloud/
+!/cpp/
+!/experiments/
+!/fast/
+!/python/
+!/scripts/
+!/tests/
+
+# Allow source files inside those trees. Everything else stays local,
+# including generated tables, saved chains, figures, logs and binaries.
+/*/**
+!/analysis/beyond_kurtosis/
+!/analysis/checks/
+!/analysis/comparison/
+!/analysis/field15_n256/
+!/analysis/modes_n256/
+!/analysis/plots_n256/
+!/analysis/*/*.py
+!/analysis/*/README.md
+!/cloud/*.sh
+!/cloud/*_inputs.sha256
+!/cpp/Makefile
+!/cpp/*.cpp
+!/cpp/*.hpp
+!/experiments/bands/
+!/experiments/control/
+!/experiments/*/*.cpp
+!/experiments/*/*.py
+!/experiments/*/*.sh
+!/fast/*.py
+!/fast/*.cpp
+!/python/*.py
+!/scripts/*.sh
+!/tests/*.py
+
+# Separate sampler under development
+/fast/zeitlin_pt.cpp
+/python/step15_pt.py
