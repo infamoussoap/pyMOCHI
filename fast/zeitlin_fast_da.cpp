@@ -10,6 +10,8 @@
 //            --dump k: with --flow, append W to <out>_dump.bin every k steps
 //            --cdump k: in sampler runs, append W to <out>_dump.bin every k trajectories (the only change from zeitlin_fast.cpp)
 //            --burn n: n trajectories that tune eps toward 80% acceptance; eps is then frozen for the main run
+//            --accelerated: predict multipliers and check the full reverse path before accepting
+//            --audit-reversibility: with --accelerated, reverse even proposals rejected by Metropolis
 //   zeitlin_fast --N 32 --init W0.bin --flow 1000 --dt 0.05 --record 5 --out run      (fluid motion to t = 1000)
 //   zeitlin_fast --N 32 --init W0.bin --check p.bin --eps 0.03 --steps 5 --out chk      (deterministic steps, for tests)
 //
@@ -493,7 +495,18 @@ struct Sampler {
     int K;
     double E, L0[3] = {0, 0, 0}, tol = 1e-13, rev_tol = 1e-8;
     bool gram = true, check = true;
-    double prob = 0;              // acceptance probability of the last trajectory, 0 if it was given up
+    bool accelerated = false, audit = false;
+    long reverse_steps = 0, screened = 0;
+    double max_return_W = 0, max_return_p = 0;
+
+    // A predictor belongs to exactly one direction of one trajectory.
+    struct Predictor {
+        double lambda[4]{}, inverse[16]{};
+        bool ready = false;
+    };
+    struct Point { Mat W, p; };
+    std::vector<Point> path;
+    double prob = 0;              // for dual averaging during warmup, zero on a failed solve or reversal
     long traj = 0, accept = 0, fail_solve = 0, fail_reverse = 0, steps = 0, newton = 0;
     Mat q, Q, T, P;
     Sampler(const Model& z, double E, bool use_L) : z(z), K(use_L ? 4 : 1), E(E), q(z.N), Q(z.N), T(z.N), P(z.N) {}
@@ -514,11 +527,14 @@ struct Sampler {
         s.Ginv = s.G;
         if (!invert(s.Ginv, K, &s.logdet)) throw std::runtime_error("singular Gram matrix");
     }
-    void tangent(Mat& p, const State& s) const {
+    void tangent(Mat& p, const State& s, double* mu = nullptr) const {
         double v[4], w[4];
         for (int a = 0; a < K; ++a) v[a] = dot(s.g[a], p);
         for (int a = 0; a < K; ++a) { w[a] = 0; for (int b = 0; b < K; ++b) w[a] += s.Ginv[a * K + b] * v[b]; }
-        for (int a = 0; a < K; ++a) axpy(-w[a], s.g[a], p);
+        for (int a = 0; a < K; ++a) {
+            if (mu) mu[a] = w[a];
+            axpy(-w[a], s.g[a], p);
+        }
     }
     void rotate(const Mat& W, const Mat& gen, double eps, Mat& out) {
         cayley(gen, eps, Q);
@@ -527,10 +543,16 @@ struct Sampler {
         mirror(out);
     }
     // one RATTLE step; false if the constraint equations were not solved
-    bool step(const State& s, const Mat& p, double eps, State& t, Mat& pt) {
+    bool step(const State& s, const Mat& p, double eps, State& t, Mat& pt,
+              Predictor* pred = nullptr) {
         double lam[4] = {0, 0, 0, 0}, r[4], ro[4], dl[4];
-        Vec B(size_t(K) * K);
-        for (int i = 0; i < K * K; ++i) B[i] = -s.Ginv[i] / eps;
+        double B[16];
+        if (pred && pred->ready) {
+            std::copy_n(pred->lambda, K, lam);
+            std::copy_n(pred->inverse, K * K, B);
+        } else {
+            for (int i = 0; i < K * K; ++i) B[i] = -s.Ginv[i] / eps;
+        }
         if (t.W.n != z.N) t.W = Mat(z.N);
         for (int it = 0; it < 60; ++it) {
             q = p;
@@ -540,12 +562,35 @@ struct Sampler {
             ++newton;
             double m = 0;
             for (int a = 0; a < K; ++a) { if (!std::isfinite(r[a])) return false; m = std::max(m, std::fabs(r[a])); }
-            if (m < tol) { gradients(t); pt = q; tangent(pt, t); return true; }
+            if (m < tol) {
+                gradients(t);
+                pt = q;
+                double mu[4];
+                tangent(pt, t, pred ? mu : nullptr);
+                if (pred) {
+                    // Extrapolate from the incoming and outgoing normal impulses.
+                    for (int a = 0; a < K; ++a) pred->lambda[a] = 2 * mu[a] - lam[a];
+                    std::copy_n(B, K * K, pred->inverse);
+                    pred->ready = true;
+                }
+                return true;
+            }
             if (it) {  // Broyden update of the inverse Jacobian
                 double y[4], u[4], d = 0;
                 for (int a = 0; a < K; ++a) { y[a] = 0; for (int b = 0; b < K; ++b) y[a] += B[a * K + b] * (r[b] - ro[b]); }
-                for (int b = 0; b < K; ++b) { u[b] = 0; for (int a = 0; a < K; ++a) u[b] += dl[a] * B[a * K + b]; }
-                for (int a = 0; a < K; ++a) d += dl[a] * y[a];
+                // In predictor mode measure changes in the physical normal impulse,
+                // whose squared norm is dl^T G dl, instead of the multiplier units.
+                double v[4]{};
+                if (pred) {
+                    for (int a = 0; a < K; ++a)
+                        for (int b = 0; b < K; ++b) v[a] += s.G[a * K + b] * dl[b];
+                } else std::copy_n(dl, K, v);
+                for (int b = 0; b < K; ++b) {
+                    u[b] = 0;
+                    for (int a = 0; a < K; ++a) u[b] += v[a] * B[a * K + b];
+                    d += v[b] * y[b];
+                }
+                if (d == 0 || !std::isfinite(d)) return false;
                 for (int a = 0; a < K; ++a) for (int b = 0; b < K; ++b) B[a * K + b] += (dl[a] - y[a]) * u[b] / d;
             }
             for (int a = 0; a < K; ++a) { dl[a] = 0; for (int b = 0; b < K; ++b) dl[a] -= B[a * K + b] * r[b]; }
@@ -569,8 +614,36 @@ struct Sampler {
         }
         throw std::runtime_error("could not reach the constraint surface");
     }
+    // Validate the entire trajectory map. Reusing forward multipliers in the
+    // reverse solve could steer it to a root it would never find on its own.
+    bool retrace(const State& end, Mat& p, double eps, State& tmp, Mat& pt) {
+        Predictor reverse;
+        State a = end;
+        for (auto& v : p.re) v = -v;
+        for (auto& v : p.im) v = -v;
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
+            ++reverse_steps;
+            if (!step(a, p, eps, tmp, pt, &reverse)) return false;
+            double ew = 0, ep = 0;
+            for (size_t i = 0; i < p.re.size(); ++i) {
+                const double wr = std::fabs(tmp.W.re[i] - it->W.re[i]);
+                const double wi = std::fabs(tmp.W.im[i] - it->W.im[i]);
+                const double pr = std::fabs(pt.re[i] + it->p.re[i]);
+                const double pi = std::fabs(pt.im[i] + it->p.im[i]);
+                if (!(wr < rev_tol && wi < rev_tol && pr < rev_tol && pi < rev_tol))
+                    return false;
+                ew = std::max(ew, std::max(wr, wi));
+                ep = std::max(ep, std::max(pr, pi));
+            }
+            max_return_W = std::max(max_return_W, ew);
+            max_return_p = std::max(max_return_p, ep);
+            std::swap(a, tmp);
+            std::swap(p, pt);
+        }
+        return true;
+    }
     template <class Rng>
-    void trajectory(State& s, Rng& rng, double eps, int n) {
+    void trajectory(State& s, Rng& rng, double eps, int n, bool tuning = false) {
         ++traj; prob = 0;
         const int N = z.N;
         std::normal_distribution<double> nd;
@@ -586,10 +659,20 @@ struct Sampler {
         tangent(p, s);
         const double h0 = 0.5 * dot(p, p) + (gram ? 0.5 * s.logdet : 0);
         State a = s, b, c;
+        Predictor forward;
+        if (accelerated) path.resize(n);
         for (int k = 0; k < n; ++k) {
             ++steps;
-            if (!step(a, p, eps, b, pt)) { ++fail_solve; return; }
-            if (check) {
+            if (accelerated) {
+                path[k].W = a.W;
+                path[k].p = p;
+            }
+            if (!step(a, p, eps, b, pt, accelerated ? &forward : nullptr)) {
+                ++fail_solve;
+                return;
+            }
+            if (check && !accelerated) {
+                ++reverse_steps;
                 Mat m = pt;
                 for (auto& v : m.re) v = -v;
                 for (auto& v : m.im) v = -v;
@@ -600,8 +683,17 @@ struct Sampler {
             std::swap(a, b); std::swap(p, pt);
         }
         const double h1 = 0.5 * dot(p, p) + (gram ? 0.5 * a.logdet : 0);
-        prob = std::isfinite(h1) ? std::min(1.0, std::exp(h0 - h1)) : 0.0;
-        if (std::log(std::uniform_real_distribution<double>()(rng)) < h0 - h1) { ++accept; std::swap(s, a); }
+        const bool take = std::log(std::uniform_real_distribution<double>()(rng)) < h0 - h1;
+        // During adaptation the acceptance probability needs the reverse
+        // check even after a failed Metropolis draw. Once frozen, a failed
+        // draw is a rejection regardless of the result of that check.
+        if (accelerated) {
+            if (!tuning && !audit && !take) { ++screened; return; }
+            if (!retrace(a, p, eps, b, pt)) { ++fail_reverse; return; }
+        }
+        if (!std::isfinite(h1)) return;
+        prob = std::min(1.0, std::exp(h0 - h1));
+        if (take) { ++accept; std::swap(s, a); }
     }
 };
 
@@ -684,7 +776,8 @@ int main(int argc, char** argv) try {
         std::string k = argv[i];
         if (k.rfind("--", 0) != 0) throw std::runtime_error("unexpected argument " + k);
         k = k.substr(2);
-        if (k == "energy-only" || k == "no-gram" || k == "no-reverse-check") o[k] = "1";
+        if (k == "energy-only" || k == "no-gram" || k == "no-reverse-check" ||
+            k == "accelerated" || k == "audit-reversibility") o[k] = "1";
         else if (i + 1 < argc) o[k] = argv[++i];
         else throw std::runtime_error("missing value for --" + k);
     }
@@ -708,13 +801,25 @@ int main(int argc, char** argv) try {
     Sampler mc(z, num("E", z.energy(s.W, P)), !o.count("energy-only"));
     mc.gram = !o.count("no-gram");
     mc.check = !o.count("no-reverse-check");
+    mc.accelerated = o.count("accelerated");
+    mc.audit = o.count("audit-reversibility");
+    if (mc.audit && !mc.accelerated)
+        throw std::runtime_error("--audit-reversibility requires --accelerated");
+    if (mc.accelerated && (!mc.check || steps <= 0 || o.count("flow")))
+        throw std::runtime_error("--accelerated requires HMC, positive steps and reverse checks");
     const double en0 = dot(s.W, s.W);
     if (o.count("check")) {
         mc.prepare(s);
         Mat p = load(o["check"], N), q(N);
         mc.tangent(p, s);
         State t;
-        for (int k = 0; k < steps; ++k) { if (!mc.step(s, p, eps, t, q)) throw std::runtime_error("step failed"); std::swap(s, t); std::swap(p, q); }
+        Sampler::Predictor pred;
+        for (int k = 0; k < steps; ++k) {
+            if (!mc.step(s, p, eps, t, q, mc.accelerated ? &pred : nullptr))
+                throw std::runtime_error("step failed");
+            std::swap(s, t);
+            std::swap(p, q);
+        }
         save(o["out"] + "_W.bin", s.W); save(o["out"] + "_p.bin", p);
         double ob[5]; z.observables(s.W, ob);
         printf("%.15g %.15g %.15g %.15g %.15g %.15g\n", ob[0], ob[1], ob[2], ob[3], ob[4], s.logdet);
@@ -754,17 +859,19 @@ int main(int argc, char** argv) try {
         const double target = num("target", 0.8), mu = std::log(10 * eps);
         double H = 0, avg = 0;
         for (long n = 1, burn = long(num("burn", 0)); n <= burn; ++n) {
-            mc.trajectory(s, rng, step * jitter(rng), steps);
+            mc.trajectory(s, rng, step * jitter(rng), steps, true);
             H += (target - mc.prob - H) / (n + 10.0);
             const double x = mu - std::sqrt(double(n)) / 0.05 * H, w = std::pow(double(n), -0.75);
             avg += w * (x - avg); step = std::exp(x);
             if (n == burn) step = std::exp(avg);
         }
     } else for (long n = 0, burn = long(num("burn", 0)), acc = 0; n < burn; ++n) {  // finite adaptation, then frozen
-        mc.trajectory(s, rng, step * jitter(rng), steps);
+        mc.trajectory(s, rng, step * jitter(rng), steps, true);
         if (n % 10 == 9) { const double a = (mc.accept - acc) / 10.0; acc = mc.accept; step *= a > 0.85 ? 1.15 : a < 0.35 ? 0.5 : a < 0.75 ? 0.87 : 1.0; }
     }
     mc.traj = mc.accept = mc.fail_solve = mc.fail_reverse = mc.steps = mc.newton = 0;
+    mc.reverse_steps = mc.screened = 0;
+    mc.max_return_W = mc.max_return_p = 0;
     FILE* f = std::fopen((o["out"] + ".csv").c_str(), "w");
     if (!f) throw std::runtime_error("cannot write " + o["out"] + ".csv");
     fprintf(f, "traj,share_l2,kurtosis,max_over_rms,kurt_fixed64,kurt_fixed32,constraint_error,enstrophy_drift,logdet_gram\n");
@@ -782,8 +889,12 @@ int main(int argc, char** argv) try {
     std::fclose(f);
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     save(o["out"] + "_final.bin", s.W);
+    if (mc.accelerated)
+        printf("screened=%ld reverse_steps=%ld max_return_W=%.3g max_return_p=%.3g ",
+               mc.screened, mc.reverse_steps, mc.max_return_W, mc.max_return_p);
+    const long calls = mc.accelerated ? mc.steps + mc.reverse_steps : mc.steps * (mc.check ? 2 : 1);
     printf("N=%d eps=%.4g traj=%ld accept=%.3f solve_fail=%ld reverse_fail=%ld solves_per_step=%.2f seconds=%.2f\n",
-           N, step, mc.traj, double(mc.accept) / mc.traj, mc.fail_solve, mc.fail_reverse, double(mc.newton) / mc.steps / (mc.check ? 2 : 1), sec);
+           N, step, mc.traj, double(mc.accept) / mc.traj, mc.fail_solve, mc.fail_reverse, double(mc.newton) / calls, sec);
     return 0;
 } catch (const std::exception& e) {
     fprintf(stderr, "error: %s\n", e.what());

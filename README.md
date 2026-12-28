@@ -35,6 +35,21 @@ The compiled programs require Make and a C++17 compiler. The reference sampler u
 
 The matrix entropy solver and derivative experiment additionally require `python -m pip install python-flint==0.9.0`.
 
+## Accelerated ordinary HMC
+
+The dual-averaging executable accepts `--accelerated`. This option carries the Broyden inverse estimate between steps of one trajectory, extrapolates the constraint multipliers, and measures multiplier changes in the Gram metric. Each momentum refresh and each reverse sweep starts with an empty predictor. The default sampler still checks each step separately.
+
+The accelerated method retraces the full path from the proposed state with reversed momentum. It checks both the matrix and momentum at every step, using the same constraint tolerance of `1e-13` and a componentwise return tolerance of `1e-8`. The saved path requires about `32 * steps * N^2` extra bytes per worker. After warmup, a failed Metropolis draw can skip the reverse sweep because the proposal is already rejected. Use `--audit-reversibility` with `--accelerated` to check every completed proposal. The `screened` counter counts skipped sweeps. The return errors cover steps that passed the check, and `reverse_fail` counts rejected sweeps.
+
+After `make samplers`, run the tests and compare trajectory lengths on an archived field or your own Hermitian complex128 matrix in row-major order. The example input requires the replication data.
+
+```sh
+python tests/test_accelerated.py
+python fast/tune_hmc.py --N 32 --init results/step3/B_N32_seed1_eq0_final.bin --lengths 6 10 16
+```
+
+The pilot compares ordinary HMC at ten steps with each accelerated length. Each chain adapts its step size during warmup. Use `--burn 0 --eps H` with a previously tuned value of `H` to fix the step size across lengths. The table gives production ESS per worker second for fixed-smoothing kurtosis and the degree-two energy share (E2). Weigh both rates and check the largest rank-normalized split R-hat before picking a length for a fresh run. All pilot chains start at the same matrix, so they can miss other modes. Set `ZEITLIN_DA` to select a different build for both Python scripts.
+
 ## Code map
 
 | Directory | Contents |
