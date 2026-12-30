@@ -148,7 +148,7 @@ def _read_tables():
     return results
 
 
-def _plot(data):
+def _plot(data, target=PAPER / "figures" / "field15.pdf"):
     plt.switch_backend("Agg")
     mpl.rcParams.update({"font.family": "STIXGeneral", "font.size": 11,
                          "mathtext.fontset": "stix", "pdf.fonttype": 42,
@@ -156,8 +156,8 @@ def _plot(data):
                          "axes.linewidth": 0.65, "axes.edgecolor": INK,
                          "text.color": INK, "axes.labelcolor": INK,
                          "xtick.color": INK, "ytick.color": INK})
-    fig, ax = plt.subplots(figsize=(8.0, 4.3))
-    fig.subplots_adjust(left=0.091, right=0.981, bottom=0.228, top=0.815)
+    fig, ax = plt.subplots(figsize=(8.0, 3.9))
+    fig.subplots_adjust(left=0.091, right=0.981, bottom=0.149, top=0.796)
     ax.set_axisbelow(True)
     ax.grid(axis="y", color="#d8dce0", linewidth=0.5)
 
@@ -183,17 +183,13 @@ def _plot(data):
            xticks=SIZES, ylabel=r"Smoothed vorticity kurtosis $\kappa_{1/64}$")
     ax.tick_params(length=3, width=0.6, pad=4)
     ax.set_xlabel(r"Matrix size $N$", labelpad=3)
-    fig.text(0.09, 0.929, "Field 15", fontsize=14, weight="bold")
+    fig.text(0.09, 0.922, "Field 15", fontsize=14, weight="bold")
     fig.legend([dots, square, obs, mpl.patches.Patch(fc="#b7d9e9",
                                                     ec="#4582a5", lw=0.65)],
                ["Matrix maxima", "MRS maximum", "Sample mean ± SD",
                 "Sample density"], ncol=4, loc="upper right",
                bbox_to_anchor=(0.991, 0.99), columnspacing=1.1, frameon=False,
                handlelength=1.4, handletextpad=0.45, fontsize=10.5)
-    fig.text(0.09, 0.055, r"Two chains at $N=48,64$ and eight at "
-             r"$N=96,128$. At $N=96$ a 50-move mean above 7.75 "
-             r"defines the upper state.", fontsize=10, color="#384e61")
-    target = PAPER / "figures" / "field15.pdf"
     target.parent.mkdir(exist_ok=True)
     fig.savefig(target, metadata={"CreationDate": None})
     plt.close(fig)

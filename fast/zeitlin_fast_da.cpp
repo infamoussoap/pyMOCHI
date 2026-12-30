@@ -12,6 +12,9 @@
 //            --burn n: n trajectories that tune eps toward 80% acceptance; eps is then frozen for the main run
 //            --accelerated: predict multipliers and check the full reverse path before accepting
 //            --audit-reversibility: with --accelerated, reverse even proposals rejected by Metropolis
+//            --until n: stop at absolute move n (including --burn), save <out>.state
+//            --resume state: supply the corresponding _final.bin as --init and the original --E
+//            --pause-file path: with --until, checkpoint after a move if path exists
 //   zeitlin_fast --N 32 --init W0.bin --flow 1000 --dt 0.05 --record 5 --out run      (fluid motion to t = 1000)
 //   zeitlin_fast --N 32 --init W0.bin --check p.bin --eps 0.03 --steps 5 --out chk      (deterministic steps, for tests)
 //
@@ -23,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <random>
 #include <stdexcept>
@@ -770,7 +774,27 @@ static void append(const std::string& f, const Mat& m) {
     o.write(reinterpret_cast<const char*>(v.data()), std::streamsize(v.size() * sizeof(float)));
 }
 
+// A normal distribution lives for just one trajectory. Only the engine
+// crosses a checkpoint. Stream formats differ between libc++ and libstdc++,
+// so retain the number of raw draws for a portable fallback on migration.
+struct ChainRng : std::mt19937_64 {
+    using std::mt19937_64::mt19937_64;
+    unsigned long long draws = 0;
+    result_type operator()() { ++draws; return std::mt19937_64::operator()(); }
+#if defined(_LIBCPP_VERSION)
+    static constexpr int format = 1;
+#elif defined(__GLIBCXX__)
+    static constexpr int format = 2;
+#else
+    static constexpr int format = 0;
+#endif
+};
+
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::string(argv[1]) == "--checkpoint-version") {
+        puts("1");
+        return 0;
+    }
     std::map<std::string, std::string> o;
     for (int i = 1; i < argc; ++i) {
         std::string k = argv[i];
@@ -807,7 +831,7 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("--audit-reversibility requires --accelerated");
     if (mc.accelerated && (!mc.check || steps <= 0 || o.count("flow")))
         throw std::runtime_error("--accelerated requires HMC, positive steps and reverse checks");
-    const double en0 = dot(s.W, s.W);
+    double en0 = dot(s.W, s.W);
     if (o.count("check")) {
         mc.prepare(s);
         Mat p = load(o["check"], N), q(N);
@@ -849,21 +873,51 @@ int main(int argc, char** argv) try {
         printf("N=%d flow to t=%g dt=%g rounds_per_step=%.2f seconds=%.2f\n", N, n * dt, dt, double(f.rounds) / f.steps, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         return 0;
     }
-    mc.settle(s);
-    std::mt19937_64 rng(static_cast<unsigned long long>(num("seed", 1)));
+    const long burn = long(num("burn", 0));
+    long until = long(num("until", burn + ntraj));
+    auto pausing = [&]() {
+        return o.count("pause-file") && o.count("until") &&
+               std::ifstream(o.at("pause-file")).good();
+    };
+    const auto seed = static_cast<unsigned long long>(num("seed", 1));
+    ChainRng rng(seed);
     std::uniform_real_distribution<double> jitter(0.8, 1.2);
-    double step = eps;
+    double step = eps, H = 0, avg = 0;
+    long offset = 0;
+    if (o.count("until") || o.count("resume")) {
+        if (!o.count("target") || !o.count("E") || !o.count("until") ||
+            until <= 0 || until > burn + ntraj)
+            throw std::runtime_error("check --until, --target and --E for checkpoints");
+    }
+    if (o.count("resume")) {
+        std::ifstream in(o["resume"]);
+        int format, size, length;
+        unsigned long long original;
+        long warmup;
+        double energy, initial, target;
+        if (!(in >> offset >> step >> H >> avg >> en0 >> rng.draws >> format
+                 >> size >> original >> warmup >> length >> energy >> initial >> target)
+            || size != N || original != seed || warmup != burn || length != steps
+            || energy != mc.E || initial != eps || target != num("target", 0)
+            || offset <= 0 || offset >= until || !(step > 0))
+            throw std::runtime_error("invalid or incompatible checkpoint");
+        if (format && format == ChainRng::format) {
+            if (!(in >> static_cast<std::mt19937_64&>(rng)))
+                throw std::runtime_error("invalid random engine");
+        } else rng.discard(rng.draws);
+        mc.prepare(s);
+    } else mc.settle(s);
     if (o.count("target")) {
         // Dual averaging (Hoffman and Gelman 2014, algorithm 5, with their constants 0.05, 10 and 0.75): every trajectory's acceptance probability
         // moves the step towards the target; the weighted average of the steps tried is then frozen for the whole run.
         const double target = num("target", 0.8), mu = std::log(10 * eps);
-        double H = 0, avg = 0;
-        for (long n = 1, burn = long(num("burn", 0)); n <= burn; ++n) {
+        for (long n = offset + 1; n <= std::min(burn, until); ++n) {
             mc.trajectory(s, rng, step * jitter(rng), steps, true);
             H += (target - mc.prob - H) / (n + 10.0);
             const double x = mu - std::sqrt(double(n)) / 0.05 * H, w = std::pow(double(n), -0.75);
             avg += w * (x - avg); step = std::exp(x);
             if (n == burn) step = std::exp(avg);
+            if (pausing()) until = n;
         }
     } else for (long n = 0, burn = long(num("burn", 0)), acc = 0; n < burn; ++n) {  // finite adaptation, then frozen
         mc.trajectory(s, rng, step * jitter(rng), steps, true);
@@ -876,7 +930,7 @@ int main(int argc, char** argv) try {
     if (!f) throw std::runtime_error("cannot write " + o["out"] + ".csv");
     fprintf(f, "traj,share_l2,kurtosis,max_over_rms,kurt_fixed64,kurt_fixed32,constraint_error,enstrophy_drift,logdet_gram\n");
     const auto t0 = std::chrono::steady_clock::now();
-    for (long n = 1; n <= ntraj; ++n) {
+    for (long n = std::max(0L, offset - burn) + 1; n <= until - burn; ++n) {
         mc.trajectory(s, rng, step * jitter(rng), steps);
         if (n % every == 0) {
             double ob[5], r[4], m = 0;
@@ -885,10 +939,26 @@ int main(int argc, char** argv) try {
             fprintf(f, "%ld,%.10g,%.10g,%.10g,%.10g,%.10g,%.3g,%.3g,%.10g\n", n, ob[0], ob[1], ob[2], ob[3], ob[4], m, dot(s.W, s.W) / en0 - 1, s.logdet);
             if (o.count("cdump") && n % int(num("cdump", 1)) == 0) append(o["out"] + "_dump.bin", s.W);
         }
+        if (pausing()) until = burn + n;
     }
     std::fclose(f);
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     save(o["out"] + "_final.bin", s.W);
+    if (o.count("until")) {
+        std::ofstream out(o["out"] + ".state");
+        out << std::setprecision(17) << until << ' ' << step << ' ' << H << ' '
+            << avg << ' ' << en0 << ' ' << rng.draws << ' ' << ChainRng::format
+            << ' ' << N << ' ' << seed << ' ' << burn << ' ' << steps << ' '
+            << mc.E << ' ' << eps << ' ' << num("target", 0) << '\n'
+            << static_cast<const std::mt19937_64&>(rng) << '\n';
+        out.close();
+        if (!out) throw std::runtime_error("checkpoint write failed");
+        if (!mc.traj) {
+            printf("adapted=%ld eps=%.17g\n", until, step);
+            return 0;
+        }
+        printf("accepted=%ld ", mc.accept);
+    }
     if (mc.accelerated)
         printf("screened=%ld reverse_steps=%ld max_return_W=%.3g max_return_p=%.3g ",
                mc.screened, mc.reverse_steps, mc.max_return_W, mc.max_return_p);

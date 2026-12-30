@@ -13,6 +13,13 @@ all:
 samplers: all
 	$(MAKE) -C cpp optimized
 
+.PHONY: experiment-worker test-driver
+experiment-worker:
+	$(MAKE) -C cpp worker
+
+test-driver: experiment-worker
+	$(PYTHON) tests/test_driver.py
+
 experiments:
 	$(MAKE) -C cpp experiments
 

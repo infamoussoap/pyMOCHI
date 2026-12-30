@@ -239,13 +239,13 @@ def _collect(cases, energies):
     return means
 
 
-def _lines(ax, y):
-    ax.plot(SIZES, y[:, 0], color=HMC, lw=1.55, marker="o", ms=4.2,
+def _lines(ax, y, sizes=SIZES):
+    ax.plot(sizes, y[:, 0], color=HMC, lw=1.55, marker="o", ms=4.2,
             mec="white", mew=0.55, label=NAMES[0], zorder=4)
-    ax.plot(SIZES, y[:, 1], color=MATRIX, lw=1.25, ls=(0, (4, 2)),
+    ax.plot(sizes, y[:, 1], color=MATRIX, lw=1.25, ls=(0, (4, 2)),
             marker="o", ms=6.8, mfc="white", mew=1.05, label=NAMES[1],
             zorder=3)
-    ax.plot(SIZES, y[:, 2], color=MRS, lw=1.1, ls=(0, (1.5, 1.8)),
+    ax.plot(sizes, y[:, 2], color=MRS, lw=1.1, ls=(0, (1.5, 1.8)),
             marker="s", ms=4.0, mfc="white", mew=1.0, label=NAMES[2],
             zorder=2)
 
@@ -287,7 +287,7 @@ def _resolution(means):
     plt.close(fig)
 
 
-def _paired(errors):
+def _paired(errors, target="paired.pdf"):
     fig, axes = plt.subplots(1, 2, figsize=(6.5, 3.3))
     fig.subplots_adjust(left=0.075, right=0.985, top=0.91, bottom=0.222,
                         wspace=0.21)
@@ -314,7 +314,7 @@ def _paired(errors):
     axes[0].set(xlabel="Absolute error in minimum", ylabel="Initial field")
     axes[1].set_xlabel("Relative error in aligned mean")
     axes[1].xaxis.set_major_formatter(mpl.ticker.PercentFormatter(1, 0))
-    _export(fig, "paired.pdf")
+    _export(fig, target)
 
 
 def main():

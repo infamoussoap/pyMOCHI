@@ -278,7 +278,7 @@ def _panel(ax, values, colors, norm):
         ax.plot([-edge, edge], [np.sin(angle)] * 2, **line)
 
 
-def _figure(maps):
+def _figure(maps, path=HERE / "figures" / "maps.pdf"):
     plt.switch_backend("Agg")
     mpl.rcParams.update({"font.family": "STIXGeneral", "font.size": 9,
                          "mathtext.fontset": "stix", "pdf.fonttype": 42})
@@ -314,7 +314,6 @@ def _figure(maps):
     bar.ax.tick_params(length=2, pad=2, width=0.5)
     fig.text(0.32, 0.111, "Smoothed vorticity", ha="right", va="center")
 
-    path = HERE / "figures" / "maps.pdf"
     path.parent.mkdir(exist_ok=True)
     fig.savefig(path, dpi=450, metadata={"CreationDate": None})
     plt.close(fig)

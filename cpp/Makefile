@@ -39,6 +39,13 @@ PROGRAMS := zeitlin_fast zeitlin_fast_dump zeitlin_fast_da
 .PHONY: optimized experiments
 optimized: $(addprefix $(FAST)/,$(addsuffix .$(OS),$(PROGRAMS)))
 
+.PHONY: worker
+worker: ../build/zeitlin_worker.$(OS)
+
+../build/zeitlin_worker.$(OS): $(FAST)/zeitlin_fast_da.cpp Makefile
+	mkdir -p ../build
+	$(CXX) $(CXXFLAGS) $(NATIVE) -pthread $< -o $@ $(if $(filter Darwin,$(OS)),$(BLAS))
+
 $(FAST)/%.$(OS): $(FAST)/%.cpp Makefile
 	$(CXX) $(CXXFLAGS) $(NATIVE) -pthread $< -o $@
 
